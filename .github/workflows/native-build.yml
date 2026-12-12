@@ -1,0 +1,114 @@
+name: LeoSoft native runtime build
+
+# Builds and independently verifies a native runtime component used by the LeoSoft SDKs.
+# Source location and build script path are provided through Actions secrets.
+# Public output is limited to a pass/fail summary. No artifacts are uploaded.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Ref to build from (branch, tag or full commit SHA)'
+        required: true
+        default: 'main'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  native-build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - name: Validate ref
+        shell: bash
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          export LC_ALL=C
+          if [[ "$REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]] && [[ "$REF" != *".."* ]]; then
+            echo "Ref accepted"
+          else
+            echo "Ref not allowed" >&2; exit 1
+          fi
+
+      - name: Check out source
+        shell: bash
+        env:
+          PRIVATE_REPO: ${{ secrets.AOI_PRIVATE_REPO }}
+          SSH_KEY: ${{ secrets.AOI_DEPLOY_KEY }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set -uo pipefail
+          umask 077
+          t="$RUNNER_TEMP"; if command -v cygpath >/dev/null 2>&1; then t=$(cygpath -m "$t"); fi
+          key="$t/leosoft_k"; kh="$t/leosoft_kh"
+          trap 'rm -f -- "$key" "$kh"' EXIT
+          if [[ -z "$PRIVATE_REPO" || -z "$SSH_KEY" ]]; then echo "Checkout failed: configuration missing." >&2; exit 1; fi
+          printf '%s\n' "$SSH_KEY" > "$key"
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$kh"
+          export GIT_SSH_COMMAND="ssh -i '$key' -o IdentitiesOnly=yes -o UserKnownHostsFile='$kh' -o StrictHostKeyChecking=yes -o LogLevel=QUIET"
+          rc=0
+          {
+            git init -q src &&
+            git -C src fetch -q --no-tags --depth 1 "git@github.com:${PRIVATE_REPO}.git" "$REF" &&
+            git -C src -c advice.detachedHead=false checkout -q FETCH_HEAD
+          } >/dev/null 2>&1 || rc=$?
+          rm -f -- "$key" "$kh"
+          if (( rc != 0 )); then echo "Checkout failed." >&2; exit 1; fi
+          echo "Checkout: ok"
+
+      - name: Enter x64 Developer PowerShell (VS2022)
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Build native runtime from source
+        shell: powershell
+        env:
+          BUILD_SCRIPT: ${{ secrets.AOI_BUILD_SCRIPT }}
+        run: |
+          $stage = Join-Path $env:GITHUB_WORKSPACE 'stage'
+          if (-not $env:BUILD_SCRIPT) { Write-Output 'build: failed (not configured)'; exit 1 }
+          $script = Join-Path $env:GITHUB_WORKSPACE (Join-Path 'src' $env:BUILD_SCRIPT)
+          & $script -OutDir $stage *> (Join-Path $env:RUNNER_TEMP 'native-build.log')
+          if ($LASTEXITCODE -ne 0) { Write-Output 'build: failed'; exit 1 }
+          Write-Output 'build: passed'
+
+      - name: Verify staged runtime (independent re-check)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ok = $true
+          try {
+            $stage = Join-Path $env:GITHUB_WORKSPACE 'stage'
+            $bin = Join-Path $stage 'tools\tesseract'
+            $exe = Join-Path $bin 'tesseract.exe'
+            foreach ($p in @($exe, (Join-Path $bin 'tesseract55.dll'), (Join-Path $bin 'leptonica-1.85.0.dll'), (Join-Path $stage 'SHA256.json'))) {
+              if (-not (Test-Path -LiteralPath $p)) { $ok = $false }
+            }
+            if ($ok) {
+              & $exe --version *> $null
+              if ($LASTEXITCODE -ne 0) { $ok = $false }
+              $langs = & $exe --list-langs --tessdata-dir (Join-Path $bin 'tessdata') 2>$null
+              if ($langs -notcontains 'eng') { $ok = $false }
+              foreach ($name in 'tesseract.exe', 'tesseract55.dll', 'leptonica-1.85.0.dll') {
+                $imports = & dumpbin.exe /DEPENDENTS (Join-Path $bin $name) 2>$null
+                if ($imports -match '(?i)\b(?:libgcc[^\s]*|libstdc\+\+[^\s]*|libwinpthread[^\s]*)\.dll\b') { $ok = $false }
+              }
+            }
+          } catch { $ok = $false }
+          if ($ok) {
+            Write-Output 'verify: passed (runtime runs, language data present, no disallowed runtime imports)'
+            'native runtime: passed' | Add-Content $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          Write-Output 'verify: failed'
+          'native runtime: failed' | Add-Content $env:GITHUB_STEP_SUMMARY
+          exit 1
+
+      - name: Clean up
+        if: always()
+        shell: bash
+        run: rm -rf -- "$GITHUB_WORKSPACE/stage" "$GITHUB_WORKSPACE/src" "$RUNNER_TEMP/native-build.log" "$RUNNER_TEMP/leosoft_k" "$RUNNER_TEMP/leosoft_kh"

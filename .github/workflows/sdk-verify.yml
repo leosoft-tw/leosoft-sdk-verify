@@ -1,0 +1,245 @@
+name: LeoSoft SDK verification
+
+# Public quality dashboard for the LeoSoft SDKs.
+# Source location, build target, test project and verification script are
+# provided through Actions secrets and are never written in this file.
+# Public output is limited to pass/fail count summaries. No artifacts are uploaded.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Ref to test (branch, tag or full commit SHA; empty = default branch)'
+        required: false
+        default: ''
+        type: string
+      suite:
+        description: 'Which read-only access key to use'
+        required: true
+        default: aoi
+        type: choice
+        options: [aoi, gem200]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-verify-${{ inputs.suite }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+      fail-fast: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      DOTNET_NOLOGO: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      LEOSOFT_NO_AUTO_ACTIVATE: '1'
+    steps:
+      - name: Validate ref
+        shell: bash
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          export LC_ALL=C
+          if [[ -z "$REF" ]]; then echo "Ref: default branch"; exit 0; fi
+          if [[ "$REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]] && [[ "$REF" != *".."* ]]; then
+            echo "Ref accepted"
+          else
+            echo "Ref not allowed" >&2; exit 1
+          fi
+
+      - name: Check out source
+        shell: bash
+        env:
+          PRIVATE_REPO: ${{ inputs.suite == 'gem200' && secrets.GEM200_PRIVATE_REPO || secrets.AOI_PRIVATE_REPO }}
+          SSH_KEY: ${{ inputs.suite == 'gem200' && secrets.GEM200_DEPLOY_KEY || secrets.AOI_DEPLOY_KEY }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set -uo pipefail
+          umask 077
+          t="$RUNNER_TEMP"; if command -v cygpath >/dev/null 2>&1; then t=$(cygpath -m "$t"); fi
+          key="$t/leosoft_k"; kh="$t/leosoft_kh"
+          trap 'rm -f -- "$key" "$kh"' EXIT
+          if [[ -z "$PRIVATE_REPO" || -z "$SSH_KEY" ]]; then echo "Checkout failed: configuration missing." >&2; exit 1; fi
+          printf '%s\n' "$SSH_KEY" > "$key"
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$kh"
+          export GIT_SSH_COMMAND="ssh -i '$key' -o IdentitiesOnly=yes -o UserKnownHostsFile='$kh' -o StrictHostKeyChecking=yes -o LogLevel=QUIET"
+          rc=0
+          {
+            git init -q src &&
+            git -C src fetch -q --no-tags --depth 1 "git@github.com:${PRIVATE_REPO}.git" "${REF:-HEAD}" &&
+            git -C src -c advice.detachedHead=false checkout -q FETCH_HEAD
+          } >/dev/null 2>&1 || rc=$?
+          rm -f -- "$key" "$kh"
+          if (( rc != 0 )); then echo "Checkout failed." >&2; exit 1; fi
+          echo "Checkout: ok"
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: |
+            8.0.426
+            10.0.402
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node
+        if: inputs.suite == 'gem200'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Install system dependency [Linux]
+        if: runner.os == 'Linux' && inputs.suite != 'gem200'
+        shell: bash
+        run: |
+          sudo apt-get update -qq >/dev/null 2>&1
+          sudo apt-get install -y -qq tesseract-ocr poppler-utils >/dev/null 2>&1
+          echo "Dependencies: ok"
+
+      - name: Install system dependency [Windows]
+        if: runner.os == 'Windows' && inputs.suite != 'gem200'
+        shell: pwsh
+        run: |
+          choco install tesseract --no-progress -y *> $null
+          if ($LASTEXITCODE -ne 0) { Write-Output 'Dependencies: failed'; exit $LASTEXITCODE }
+          'C:\Program Files\Tesseract-OCR' | Add-Content $env:GITHUB_PATH
+          Write-Output 'Dependencies: ok'
+
+      - name: Build
+        if: inputs.suite != 'gem200'
+        working-directory: src
+        shell: bash
+        env:
+          BUILD_TARGET: ${{ secrets.AOI_BUILD_TARGET }}
+        run: |
+          set -uo pipefail
+          rc=0
+          if [[ -n "$BUILD_TARGET" ]]; then
+            dotnet build "$BUILD_TARGET" -c Release -m:1 -nologo -v q > "$RUNNER_TEMP/build.log" 2>&1 || rc=$?
+          else
+            echo "build: skipped (no build target configured)"
+          fi
+          if (( rc != 0 )); then echo "build: failed"; else [[ -n "$BUILD_TARGET" ]] && echo "build: passed"; fi
+          exit "$rc"
+
+      - name: Test
+        id: test
+        working-directory: src
+        shell: bash
+        env:
+          TEST_PROJECT: ${{ secrets.AOI_TEST_PROJECT }}
+          SUITE: ${{ inputs.suite }}
+          CI_SCRIPT: ${{ secrets.GEM200_CI_SCRIPT }}
+        run: |
+          set -uo pipefail
+          if [[ "$SUITE" == "gem200" ]]; then
+            rc=0
+            if [[ -z "$CI_SCRIPT" ]]; then echo "test: failed (no test script configured)"; echo "rc=1" >> "$GITHUB_OUTPUT"; exit 1; fi
+            bash "$CI_SCRIPT" > "$RUNNER_TEMP/ci.log" 2>&1 || rc=1
+            if (( rc != 0 )); then echo "test: failed"; else echo "test: completed"; fi
+            echo "rc=$rc" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          out="$RUNNER_TEMP/leosoft-results"; rm -rf -- "$out"; mkdir -p -- "$out"
+          rc=0
+          if [[ -z "$TEST_PROJECT" ]]; then echo "test: failed (no test project configured)"; echo "rc=1" >> "$GITHUB_OUTPUT"; exit 1; fi
+          for tfm in net8.0 net10.0; do
+            trc=0
+            dotnet test "$TEST_PROJECT" -c Release -f "$tfm" \
+              -p:LeoSoftLicenseChannel=Test --nologo -v quiet \
+              --logger "trx;LogFileName=test-$tfm.trx" \
+              --results-directory "$out" > "$RUNNER_TEMP/test-$tfm.log" 2>&1 || trc=$?
+            if (( trc != 0 )); then rc=1; fi
+          done
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Verify results
+        id: verify
+        if: always() && steps.test.outcome != 'skipped' && inputs.suite != 'gem200'
+        working-directory: src
+        shell: bash
+        env:
+          VERIFY_SCRIPT: ${{ secrets.AOI_VERIFY_SCRIPT }}
+        run: |
+          set -uo pipefail
+          rc=0
+          if [[ -n "$VERIFY_SCRIPT" && -f "$VERIFY_SCRIPT" ]]; then
+            python "$VERIFY_SCRIPT" "$RUNNER_TEMP/leosoft-results/test-net8.0.trx" "$RUNNER_TEMP/leosoft-results/test-net10.0.trx" > "$RUNNER_TEMP/verify.log" 2>&1 || rc=$?
+            if (( rc != 0 )); then echo "verify: failed"; else echo "verify: passed"; fi
+          else
+            echo "verify: skipped (no verification script configured)"; rc=0
+          fi
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Publish pass/fail summary
+        if: always()
+        shell: bash
+        env:
+          TEST_RC: ${{ steps.test.outputs.rc }}
+          VERIFY_RC: ${{ steps.verify.outputs.rc }}
+          SUITE: ${{ inputs.suite }}
+        run: |
+          set -uo pipefail
+          python - "$RUNNER_TEMP/leosoft-results" "$GITHUB_WORKSPACE/src/reports/ci/counts.json" "$SUITE" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import os, sys
+          import xml.etree.ElementTree as ET
+          d = sys.argv[1]
+          bad = 0
+          if sys.argv[3] == 'gem200':
+              import json
+              try:
+                  data = json.load(open(sys.argv[2], encoding='utf-8-sig'))
+              except Exception:
+                  print('counts: unreadable result=failed'); sys.exit(1)
+              for tfm in ('net8.0', 'net10.0'):
+                  groups = data.get(tfm, {})
+                  passed = sum(int(v.get('passed', 0)) for v in groups.values())
+                  failed = sum(int(v.get('failed', 0)) for v in groups.values())
+                  skipped = sum(int(v.get('skipped', 0)) for v in groups.values())
+                  ok = passed > 0 and failed == 0
+                  if not ok: bad = 1
+                  print(f"{tfm}: total={passed + failed} passed={passed} failed={failed} skipped={skipped} result={'passed' if ok else 'failed'}")
+              sys.exit(bad)
+          for tfm in ("net8.0", "net10.0"):
+              p = os.path.join(d, f"test-{tfm}.trx")
+              if not os.path.isfile(p):
+                  print(f"{tfm}: total=0 passed=0 failed=0 skipped=0 result=missing"); bad = 1; continue
+              try:
+                  root = ET.parse(p).getroot()
+              except Exception:
+                  print(f"{tfm}: total=0 passed=0 failed=0 skipped=0 result=unreadable"); bad = 1; continue
+              c = None
+              for e in root.iter():
+                  if e.tag.endswith("Counters"):
+                      c = e.attrib; break
+              g = lambda k: int((c or {}).get(k, 0) or 0)
+              total, passed, failed, skipped = g("total"), g("passed"), g("failed"), g("notExecuted")
+              ok = total > 0 and failed == 0 and passed > 0
+              if not ok: bad = 1
+              print(f"{tfm}: total={total} passed={passed} failed={failed} skipped={skipped} result={'passed' if ok else 'failed'}")
+          sys.exit(bad)
+          PY
+          sum_rc=${PIPESTATUS[0]}
+          final=0
+          [[ "${TEST_RC:-1}" == "0" ]] || final=1
+          [[ "${VERIFY_RC:-0}" == "0" ]] || final=1
+          (( sum_rc == 0 )) || final=1
+          if (( final == 0 )); then echo "overall: passed" | tee -a "$GITHUB_STEP_SUMMARY"; else echo "overall: failed" | tee -a "$GITHUB_STEP_SUMMARY"; fi
+          exit "$final"
+
+      - name: Clean up
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/ci.log" "$RUNNER_TEMP/leosoft-results" "$RUNNER_TEMP"/test-*.log "$RUNNER_TEMP/build.log" "$RUNNER_TEMP/verify.log" "$RUNNER_TEMP/leosoft_k" "$RUNNER_TEMP/leosoft_kh" src
