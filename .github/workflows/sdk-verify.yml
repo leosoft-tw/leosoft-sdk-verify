@@ -93,6 +93,54 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Prepare dependency
+        if: inputs.suite == 'gem300'
+        working-directory: src
+        shell: bash
+        env:
+          BASE_REPO: ${{ secrets.GEM300_BASE_REPO }}
+          BASE_KEY: ${{ secrets.GEM300_BASE_DEPLOY_KEY }}
+          PIN_FILE: ${{ secrets.GEM300_BASE_PIN_FILE }}
+          PIN_PROPERTY: ${{ secrets.GEM300_BASE_PIN_PROPERTY }}
+          ROOT_ENV: ${{ secrets.GEM300_BASE_ROOT_ENV }}
+          PREPARE_SCRIPT: ${{ secrets.GEM300_PREPARE_SCRIPT }}
+        run: |
+          set -uo pipefail
+          umask 077
+          if [[ -z "$BASE_REPO" || -z "$BASE_KEY" || -z "$PIN_FILE" || -z "$PIN_PROPERTY" || -z "$ROOT_ENV" || -z "$PREPARE_SCRIPT" ]]; then
+            echo "dependency: failed (configuration missing)"; exit 1
+          fi
+          pin=$(python - "$PIN_FILE" "$PIN_PROPERTY" <<'PYEOF'
+          import sys
+          import xml.etree.ElementTree as ET
+          print(ET.parse(sys.argv[1]).findtext('PropertyGroup/' + sys.argv[2]) or '')
+          PYEOF
+          )
+          if [[ ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then echo "dependency: failed (pin unreadable)"; exit 1; fi
+          root="$(cd .. && pwd)/base-dep"
+          root_mixed="$root"
+          if command -v cygpath >/dev/null 2>&1; then root_mixed=$(cygpath -m "$root"); fi
+          t="$RUNNER_TEMP"; if command -v cygpath >/dev/null 2>&1; then t=$(cygpath -m "$t"); fi
+          key="$t/leosoft_base_k"; kh="$t/leosoft_base_kh"
+          trap 'rm -f -- "$key" "$kh"' EXIT
+          printf '%s\n' "$BASE_KEY" > "$key"
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$kh"
+          export GIT_SSH_COMMAND="ssh -i '$key' -o IdentitiesOnly=yes -o UserKnownHostsFile='$kh' -o StrictHostKeyChecking=yes -o LogLevel=QUIET"
+          rc=0
+          {
+            git init -q "$root" &&
+            git -C "$root" -c core.autocrlf=false fetch -q --no-tags --depth 1 "git@github.com:${BASE_REPO}.git" "$pin" &&
+            git -C "$root" -c core.autocrlf=false -c advice.detachedHead=false checkout -q FETCH_HEAD
+          } >/dev/null 2>&1 || rc=$?
+          rm -f -- "$key" "$kh"
+          if (( rc != 0 )); then echo "dependency: failed (checkout)"; exit 1; fi
+          export "$ROOT_ENV=$root_mixed"
+          printf '%s=%s\n' "$ROOT_ENV" "$root_mixed" >> "$GITHUB_ENV"
+          if ! python "$PREPARE_SCRIPT" --prepare > "$RUNNER_TEMP/prepare.log" 2>&1; then
+            echo "dependency: failed (prepare)"; exit 1
+          fi
+          echo "dependency: ok"
+
       - name: Set up Node
         if: inputs.suite == 'gem200'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -141,6 +189,8 @@ jobs:
           TEST_PROJECT: ${{ inputs.suite == 'gem300' && secrets.GEM300_TEST_PROJECT || secrets.AOI_TEST_PROJECT }}
           SUITE: ${{ inputs.suite }}
           CI_SCRIPT: ${{ secrets.GEM200_CI_SCRIPT }}
+          TEST_ENV_SCRIPT: ${{ inputs.suite == 'gem300' && secrets.GEM300_TEST_ENV_SCRIPT || '' }}
+          TEST_BUILD_PROPERTY: ${{ inputs.suite == 'gem300' && secrets.GEM300_TEST_BUILD_PROPERTY || '' }}
         run: |
           set -uo pipefail
           if [[ "$SUITE" == "gem200" ]]; then
@@ -177,10 +227,15 @@ jobs:
           out="$RUNNER_TEMP/leosoft-results"; rm -rf -- "$out"; mkdir -p -- "$out"
           rc=0
           if [[ -z "$TEST_PROJECT" ]]; then echo "test: failed (no test project configured)"; echo "rc=1" >> "$GITHUB_OUTPUT"; exit 1; fi
+          if [[ -n "$TEST_ENV_SCRIPT" ]]; then
+            source "$TEST_ENV_SCRIPT" > "$RUNNER_TEMP/test-env.log" 2>&1 || rc=1
+          fi
+          extra=()
+          if [[ -n "$TEST_BUILD_PROPERTY" ]]; then extra+=("-p:${TEST_BUILD_PROPERTY}=true"); fi
           for tfm in net8.0 net10.0; do
             trc=0
             dotnet test "$TEST_PROJECT" -c Release -f "$tfm" \
-              -p:LeoSoftLicenseChannel=Test --nologo -v quiet \
+              -p:LeoSoftLicenseChannel=Test "${extra[@]}" --nologo -v quiet \
               --logger "trx;LogFileName=test-$tfm.trx" \
               --results-directory "$out" > "$RUNNER_TEMP/test-$tfm.log" 2>&1 || trc=$?
             if (( trc != 0 )); then rc=1; fi
@@ -274,4 +329,4 @@ jobs:
       - name: Clean up
         if: always()
         shell: bash
-        run: rm -rf -- "$RUNNER_TEMP/ci.log" "$RUNNER_TEMP/mes.log" "$RUNNER_TEMP/mes-counts.txt" "$RUNNER_TEMP/leosoft-results" "$RUNNER_TEMP"/test-*.log "$RUNNER_TEMP/build.log" "$RUNNER_TEMP/verify.log" "$RUNNER_TEMP/leosoft_k" "$RUNNER_TEMP/leosoft_kh" src
+        run: rm -rf -- "$RUNNER_TEMP/ci.log" "$RUNNER_TEMP/mes.log" "$RUNNER_TEMP/mes-counts.txt" "$RUNNER_TEMP/leosoft-results" "$RUNNER_TEMP"/test-*.log "$RUNNER_TEMP/build.log" "$RUNNER_TEMP/verify.log" "$RUNNER_TEMP/leosoft_k" "$RUNNER_TEMP/leosoft_kh" "$RUNNER_TEMP/leosoft_base_k" "$RUNNER_TEMP/leosoft_base_kh" "$RUNNER_TEMP/prepare.log" "$RUNNER_TEMP/test-env.log" base-dep src
