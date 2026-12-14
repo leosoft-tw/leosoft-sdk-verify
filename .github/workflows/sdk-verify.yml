@@ -18,7 +18,7 @@ on:
         required: true
         default: aoi
         type: choice
-        options: [aoi, gem200]
+        options: [aoi, gem200, gem300, mes]
 
 permissions:
   contents: read
@@ -57,8 +57,8 @@ jobs:
       - name: Check out source
         shell: bash
         env:
-          PRIVATE_REPO: ${{ inputs.suite == 'gem200' && secrets.GEM200_PRIVATE_REPO || secrets.AOI_PRIVATE_REPO }}
-          SSH_KEY: ${{ inputs.suite == 'gem200' && secrets.GEM200_DEPLOY_KEY || secrets.AOI_DEPLOY_KEY }}
+          PRIVATE_REPO: ${{ inputs.suite == 'gem200' && secrets.GEM200_PRIVATE_REPO || inputs.suite == 'gem300' && secrets.GEM300_PRIVATE_REPO || inputs.suite == 'mes' && secrets.MES_PRIVATE_REPO || secrets.AOI_PRIVATE_REPO }}
+          SSH_KEY: ${{ inputs.suite == 'gem200' && secrets.GEM200_DEPLOY_KEY || inputs.suite == 'gem300' && secrets.GEM300_DEPLOY_KEY || inputs.suite == 'mes' && secrets.MES_DEPLOY_KEY || secrets.AOI_DEPLOY_KEY }}
           REF: ${{ inputs.ref }}
         run: |
           set -uo pipefail
@@ -81,6 +81,7 @@ jobs:
           echo "Checkout: ok"
 
       - name: Set up .NET
+        if: inputs.suite != 'mes'
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: |
@@ -99,7 +100,7 @@ jobs:
           node-version: '22'
 
       - name: Install system dependency [Linux]
-        if: runner.os == 'Linux' && inputs.suite != 'gem200'
+        if: runner.os == 'Linux' && inputs.suite == 'aoi'
         shell: bash
         run: |
           sudo apt-get update -qq >/dev/null 2>&1
@@ -107,7 +108,7 @@ jobs:
           echo "Dependencies: ok"
 
       - name: Install system dependency [Windows]
-        if: runner.os == 'Windows' && inputs.suite != 'gem200'
+        if: runner.os == 'Windows' && inputs.suite == 'aoi'
         shell: pwsh
         run: |
           choco install tesseract --no-progress -y *> $null
@@ -116,7 +117,7 @@ jobs:
           Write-Output 'Dependencies: ok'
 
       - name: Build
-        if: inputs.suite != 'gem200'
+        if: inputs.suite == 'aoi'
         working-directory: src
         shell: bash
         env:
@@ -137,7 +138,7 @@ jobs:
         working-directory: src
         shell: bash
         env:
-          TEST_PROJECT: ${{ secrets.AOI_TEST_PROJECT }}
+          TEST_PROJECT: ${{ inputs.suite == 'gem300' && secrets.GEM300_TEST_PROJECT || secrets.AOI_TEST_PROJECT }}
           SUITE: ${{ inputs.suite }}
           CI_SCRIPT: ${{ secrets.GEM200_CI_SCRIPT }}
         run: |
@@ -146,6 +147,29 @@ jobs:
             rc=0
             if [[ -z "$CI_SCRIPT" ]]; then echo "test: failed (no test script configured)"; echo "rc=1" >> "$GITHUB_OUTPUT"; exit 1; fi
             bash "$CI_SCRIPT" > "$RUNNER_TEMP/ci.log" 2>&1 || rc=1
+            if (( rc != 0 )); then echo "test: failed"; else echo "test: completed"; fi
+            echo "rc=$rc" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$SUITE" == "mes" ]]; then
+            rc=0
+            python -m unittest discover -s . -t . -p 'test_*.py' > "$RUNNER_TEMP/mes.log" 2>&1 || rc=1
+            python - "$RUNNER_TEMP/mes.log" "$RUNNER_TEMP/mes-counts.txt" <<'PYEOF'
+          import re, sys
+          try:
+              text = open(sys.argv[1], encoding='utf-8', errors='replace').read()
+          except Exception:
+              text = ''
+          m = re.search(r'^Ran (\d+) tests?', text, re.M)
+          total = int(m.group(1)) if m else 0
+          def num(label):
+              mm = re.search(label + r'=(\d+)', text)
+              return int(mm.group(1)) if mm else 0
+          failed = num('failures') + num('errors')
+          skipped = num('skipped')
+          passed = max(total - failed - skipped, 0)
+          open(sys.argv[2], 'w').write(f"{total} {passed} {failed} {skipped}\n")
+          PYEOF
             if (( rc != 0 )); then echo "test: failed"; else echo "test: completed"; fi
             echo "rc=$rc" >> "$GITHUB_OUTPUT"
             exit 0
@@ -166,7 +190,7 @@ jobs:
 
       - name: Verify results
         id: verify
-        if: always() && steps.test.outcome != 'skipped' && inputs.suite != 'gem200'
+        if: always() && steps.test.outcome != 'skipped' && inputs.suite == 'aoi'
         working-directory: src
         shell: bash
         env:
@@ -192,7 +216,7 @@ jobs:
           SUITE: ${{ inputs.suite }}
         run: |
           set -uo pipefail
-          python - "$RUNNER_TEMP/leosoft-results" "$GITHUB_WORKSPACE/src/reports/ci/counts.json" "$SUITE" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python - "$RUNNER_TEMP/leosoft-results" "$GITHUB_WORKSPACE/src/reports/ci/counts.json" "$SUITE" "$RUNNER_TEMP/mes-counts.txt" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import os, sys
           import xml.etree.ElementTree as ET
           d = sys.argv[1]
@@ -212,6 +236,14 @@ jobs:
                   if not ok: bad = 1
                   print(f"{tfm}: total={passed + failed} passed={passed} failed={failed} skipped={skipped} result={'passed' if ok else 'failed'}")
               sys.exit(bad)
+          if sys.argv[3] == 'mes':
+              try:
+                  total, passed, failed, skipped = (int(x) for x in open(sys.argv[4]).read().split())
+              except Exception:
+                  print('python: total=0 passed=0 failed=0 skipped=0 result=missing'); sys.exit(1)
+              ok = total > 0 and failed == 0 and passed > 0
+              print(f"python: total={total} passed={passed} failed={failed} skipped={skipped} result={'passed' if ok else 'failed'}")
+              sys.exit(0 if ok else 1)
           for tfm in ("net8.0", "net10.0"):
               p = os.path.join(d, f"test-{tfm}.trx")
               if not os.path.isfile(p):
@@ -242,4 +274,4 @@ jobs:
       - name: Clean up
         if: always()
         shell: bash
-        run: rm -rf -- "$RUNNER_TEMP/ci.log" "$RUNNER_TEMP/leosoft-results" "$RUNNER_TEMP"/test-*.log "$RUNNER_TEMP/build.log" "$RUNNER_TEMP/verify.log" "$RUNNER_TEMP/leosoft_k" "$RUNNER_TEMP/leosoft_kh" src
+        run: rm -rf -- "$RUNNER_TEMP/ci.log" "$RUNNER_TEMP/mes.log" "$RUNNER_TEMP/mes-counts.txt" "$RUNNER_TEMP/leosoft-results" "$RUNNER_TEMP"/test-*.log "$RUNNER_TEMP/build.log" "$RUNNER_TEMP/verify.log" "$RUNNER_TEMP/leosoft_k" "$RUNNER_TEMP/leosoft_kh" src
