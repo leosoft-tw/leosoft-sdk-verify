@@ -288,7 +288,7 @@ jobs:
         run: |
           set -uo pipefail
           python - "$RUNNER_TEMP/leosoft-results" "$GITHUB_WORKSPACE/src/reports/ci/counts.json" "$SUITE" "$RUNNER_TEMP/mes-counts.txt" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
-          import hashlib, os, sys
+          import hashlib, os, re, sys
           import xml.etree.ElementTree as ET
           d = sys.argv[1]
           bad = 0
@@ -343,6 +343,8 @@ jobs:
                       print(f"{tfm}: failed-msg-sha256={hashlib.sha256(msg.encode()).hexdigest()[:16]} len={len(msg)}")
                       flags = [k for k in ("License","license","error CS","MSB","Timeout","exit","Blobs","Resize","Measurement","Duplicate","CS0579","Unhandled","exception","Exception","not found","No such") if k in msg]
                       print(f"{tfm}: failed-msg-flags={','.join(flags)}")
+                      exc = sorted(set(re.findall(r"[A-Za-z_][A-Za-z0-9_.]*Exception", msg)))
+                      print(f"{tfm}: failed-msg-exceptions={','.join(exc)}")
           sys.exit(bad)
           PY
           sum_rc=${PIPESTATUS[0]}
