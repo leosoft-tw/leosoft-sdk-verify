@@ -336,6 +336,11 @@ jobs:
                   if e.tag.endswith("UnitTestResult") and e.attrib.get("outcome") == "Failed":
                       name = e.attrib.get("testName", "")
                       print(f"{tfm}: failed-test-sha256={hashlib.sha256(name.encode()).hexdigest()[:16]}")
+                      msg = ""
+                      for sub in e.iter():
+                          if sub.tag.endswith("Message") and sub.text:
+                              msg = sub.text; break
+                      print(f"{tfm}: failed-msg-sha256={hashlib.sha256(msg.encode()).hexdigest()[:16]} len={len(msg)}")
           sys.exit(bad)
           PY
           sum_rc=${PIPESTATUS[0]}
