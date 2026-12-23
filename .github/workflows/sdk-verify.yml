@@ -288,7 +288,7 @@ jobs:
         run: |
           set -uo pipefail
           python - "$RUNNER_TEMP/leosoft-results" "$GITHUB_WORKSPACE/src/reports/ci/counts.json" "$SUITE" "$RUNNER_TEMP/mes-counts.txt" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
-          import os, sys
+          import hashlib, os, sys
           import xml.etree.ElementTree as ET
           d = sys.argv[1]
           bad = 0
@@ -332,6 +332,10 @@ jobs:
               ok = total > 0 and failed == 0 and passed > 0
               if not ok: bad = 1
               print(f"{tfm}: total={total} passed={passed} failed={failed} skipped={skipped} result={'passed' if ok else 'failed'}")
+              for e in root.iter():
+                  if e.tag.endswith("UnitTestResult") and e.attrib.get("outcome") == "Failed":
+                      name = e.attrib.get("testName", "")
+                      print(f"{tfm}: failed-test-sha256={hashlib.sha256(name.encode()).hexdigest()[:16]}")
           sys.exit(bad)
           PY
           sum_rc=${PIPESTATUS[0]}
